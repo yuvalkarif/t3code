@@ -138,7 +138,7 @@ jobs:
           {
             echo "Upstream [T3 Code v$VERSION](https://github.com/$UPSTREAM/releases/tag/v$VERSION) with the \`patches\` branch applied to the Linux x64 server. The other archives are upstream's, unchanged."
             echo
-            echo "**Patch** ($(git rev-list --count "$up..HEAD") commit(s), written against ${base#upstream-tags/}): [view the diff](https://github.com/$UPSTREAM/compare/v$VERSION...${GITHUB_REPOSITORY%%/*}:t3code:release/v$VERSION)"
+            echo "**Patch** ($(git rev-list --count "$up..HEAD") commit(s), written against ${base#upstream-tags/}): [view the diff](https://github.com/$UPSTREAM/compare/${base#upstream-tags/}...${GITHUB_REPOSITORY%%/*}:t3code:patches)"
             echo
             echo '```'
             git diff --stat "$up" HEAD
@@ -152,10 +152,12 @@ jobs:
               echo '```'
             fi
           } > notes.md
-          git push --force origin "release/v$VERSION"
+          # The release tag points at the patches commit, which is already on this repo. Pushing
+          # release/v$VERSION would mean pushing upstream's commits, and GitHub rejects those from
+          # the workflow token whenever they touch .github/workflows.
           gh release delete "v$VERSION" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "v$VERSION" out/* -R "$GITHUB_REPOSITORY" \
-            --target "release/v$VERSION" \
+            --target "$(git rev-parse origin/patches)" \
             --title "v$VERSION + Claude Remote Control" \
             --notes-file notes.md
 
