@@ -2287,10 +2287,14 @@ export const makeClaudeQueryRunner = (
                 // Keep the handshake off the first turn's critical path and skip compaction copies.
                 if (!input.untracked) {
                   runFork(
-                    Effect.tryPromise(() => startClaudeRemoteControl(queryRuntime)).pipe(
-                      Effect.catch(() =>
+                    Effect.tryPromise({
+                      try: () => startClaudeRemoteControl(queryRuntime),
+                      catch: (cause) => queryRunnerError(cause, "enableRemoteControl"),
+                    }).pipe(
+                      Effect.catch((error) =>
                         Effect.logWarning("claude-remote-control-start-failed", {
                           threadId: input.threadId,
+                          cause: error,
                         }),
                       ),
                     ),
