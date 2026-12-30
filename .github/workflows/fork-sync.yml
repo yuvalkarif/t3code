@@ -1,0 +1,339 @@
+# Fork-only: moves the fork/patches stack onto each new upstream release, checks it, and
+# starts Fork release. Nothing the fork ships changes until every check passed. See FORK.md.
+name: Fork sync
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+    # The canary: do the patches still apply to upstream main?
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Upstream version, such as 0.1.18. Empty means the latest release.
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync-${{ github.event.schedule == '43 5 * * *' && 'canary' || 'release' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: pingdotgg/t3code
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    if: github.event.schedule != '43 5 * * *' && github.repository != 'pingdotgg/t3code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      upstream_sha: ${{ steps.plan.outputs.upstream_sha }}
+      patches_sha: ${{ steps.plan.outputs.patches_sha }}
+      marker: ${{ steps.plan.outputs.marker }}
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - id: plan
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          [ -n "$version" ] || version="$(gh release view -R "$UPSTREAM" --json tagName -q '.tagName | ltrimstr("v")')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$version' is not a stable version."; exit 1; }
+          upstream="$(gh api "repos/$UPSTREAM/commits/v$version" -q .sha)"
+          patches="$(gh api "repos/$GH_REPO/commits/fork/patches" -q .sha)"
+          main="$GITHUB_SHA"
+          contains() { [[ "$(gh api "repos/$GH_REPO/compare/$upstream...$1?per_page=1" -q .status)" =~ ^(ahead|identical)$ ]]; }
+
+          run=true
+          marker="<!-- fork-sync $upstream $patches $main -->"
+          if contains "$patches" && contains "$main"; then
+            echo "Already on v$version."
+            run=false
+          elif [ "$GITHUB_EVENT_NAME" = schedule ] &&
+            gh issue list --state open --search "\"Fork sync blocked\" in:title" --json body -q '.[].body' | grep -qF -- "$marker"; then
+            # Retrying the same commits on every tick would only fail again. A push or a manual run retries.
+            echo "v$version already failed with these commits; see the open issue."
+            run=false
+          fi
+          {
+            echo "version=$version"
+            echo "upstream_sha=$upstream"
+            echo "patches_sha=$patches"
+            echo "marker=$marker"
+            echo "run=$run"
+          } >> "$GITHUB_OUTPUT"
+
+  rebase:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      patches: ${{ steps.push.outputs.patches }}
+      main: ${{ steps.push.outputs.main }}
+      reason: ${{ steps.token.outputs.reason || steps.rebase.outputs.reason || steps.merge.outputs.reason }}
+      files: ${{ steps.rebase.outputs.files || steps.merge.outputs.files }}
+    steps:
+      # GitHub rejects github.token pushes that change .github/workflows, which upstream's
+      # commits do all the time.
+      - id: token
+        env:
+          TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "reason=The FORK_SYNC_TOKEN secret is missing. FORK.md says how to create it." >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          token: ${{ secrets.FORK_SYNC_TOKEN }}
+
+      - name: Set the committer
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - id: rebase
+        name: Rebase the patches
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          FORK_PATCHES_DIR: ${{ runner.temp }}/patches
+        run: |
+          set -euo pipefail
+          status=0
+          .github/fork/sync.sh rebase "v$VERSION" || status=$?
+          if [ "$status" = 3 ]; then
+            {
+              echo "reason=A patch conflicts with v$VERSION: $(git -C "$FORK_PATCHES_DIR" log -1 --format='"%s" (%h)' REBASE_HEAD)."
+              echo "files<<EOF"
+              git -C "$FORK_PATCHES_DIR" diff --name-only --diff-filter=U
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      # main is upstream's release plus the fork's own files. A merge, so main is never rewritten.
+      # Fork release calls upstream's release-desktop.yml from main, so the two must match.
+      - id: merge
+        name: Merge the release into main
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          # Upstream's own CI waits for runners the fork does not have, hence [skip ci].
+          if ! git merge --no-edit -m "Merge upstream v$VERSION [skip ci]" "$UPSTREAM_SHA"; then
+            {
+              echo "reason=Merging v$VERSION into main conflicts."
+              echo "files<<EOF"
+              git diff --name-only --diff-filter=U
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      # Checks need the commits on GitHub. fork/next* are scratch branches only this job writes.
+      - id: push
+        name: Push the candidates
+        env:
+          FORK_PATCHES_DIR: ${{ runner.temp }}/patches
+        run: |
+          set -euo pipefail
+          patches="$(git -C "$FORK_PATCHES_DIR" rev-parse HEAD)"
+          main="$(git rev-parse HEAD)"
+          git push --force origin "$patches:refs/heads/fork/next" "$main:refs/heads/fork/next-main"
+          echo "patches=$patches" >> "$GITHUB_OUTPUT"
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+
+  # The fork's workflows call upstream's, whose inputs can change in any release.
+  workflows:
+    needs: rebase
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.rebase.outputs.main }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Lint the fork's workflows
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v$VERSION/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" .github/workflows/fork-*.yml
+
+  # The same split upstream's release.yml uses, on GitHub's runners. No secrets reach these jobs.
+  check:
+    name: ${{ matrix.name }}
+    needs: [plan, rebase]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Typecheck and lint, run: vp run check, electron: true }
+          - { name: Build, run: "vp run build:desktop:bundle" }
+          - { name: Package tests, electron: true, run: "vp run --parallel --concurrency-limit 2 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' test" }
+          - { name: Server tests 1, chromium: true, run: vp run --filter t3 test --shard 1/8 }
+          - { name: Server tests 2, chromium: true, run: vp run --filter t3 test --shard 2/8 }
+          - { name: Server tests 3, chromium: true, run: vp run --filter t3 test --shard 3/8 }
+          - { name: Server tests 4, chromium: true, run: vp run --filter t3 test --shard 4/8 }
+          - { name: Server tests 5, chromium: true, run: vp run --filter t3 test --shard 5/8 }
+          - { name: Server tests 6, chromium: true, run: vp run --filter t3 test --shard 6/8 }
+          - { name: Server tests 7, chromium: true, run: vp run --filter t3 test --shard 7/8 }
+          - { name: Server tests 8, chromium: true, run: vp run --filter t3 test --shard 8/8 }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.rebase.outputs.patches }}
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/setup-ci-deps
+      - name: Install Electron and its build libraries
+        if: matrix.electron
+        run: |
+          vp run --filter @t3tools/desktop ensure:electron
+          sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config build-essential
+      - name: Install Chromium
+        if: matrix.chromium
+        run: node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+      - name: ${{ matrix.name }}
+        env:
+          COMMAND: ${{ matrix.run }}
+        run: bash -euo pipefail -c "$COMMAND"
+
+  publish:
+    name: Update fork/patches and main
+    needs: [plan, rebase, workflows, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.rebase.outputs.main }}
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+          token: ${{ secrets.FORK_SYNC_TOKEN }}
+      # The lease refuses if fork/patches moved since the plan; main only ever fast-forwards.
+      # The old stack stays reachable from the release tag built from it.
+      - name: Push
+        env:
+          OLD: ${{ needs.plan.outputs.patches_sha }}
+          PATCHES: ${{ needs.rebase.outputs.patches }}
+          MAIN: ${{ needs.rebase.outputs.main }}
+        run: |
+          git push --atomic --force-with-lease="refs/heads/fork/patches:$OLD" origin \
+            "+$PATCHES:refs/heads/fork/patches" "$MAIN:refs/heads/main"
+      - name: Start the release and close the issue
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh workflow run fork-release.yml --ref main -f version="$VERSION"
+          for n in $(gh issue list --state open --search "\"Fork sync blocked\" in:title" --json number -q '.[].number'); do
+            gh issue close "$n" --comment "Synced to v$VERSION in $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          done
+
+  report:
+    name: Report a blocked sync
+    needs: [plan, rebase, workflows, check, publish]
+    if: failure() && needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          MARKER: ${{ needs.plan.outputs.marker }}
+          REASON: ${{ needs.rebase.outputs.reason }}
+          FILES: ${{ needs.rebase.outputs.files }}
+        run: |
+          set -euo pipefail
+          run="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          failed="$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" \
+            -q '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | "- [\(.name)](\(.html_url))"')"
+          {
+            echo "$MARKER"
+            echo "The [sync to upstream v$VERSION]($run) stopped. Nothing was released, and installed builds stay on the version they have."
+            echo
+            echo "${REASON:-The patches applied, but these jobs failed:}"
+            echo
+            if [ -n "$FILES" ]; then printf '```\n%s\n```\n' "$FILES"; else echo "$failed"; fi
+            echo
+            echo "See [FORK.md]($GITHUB_SERVER_URL/$GH_REPO/blob/main/FORK.md#resolving-a-conflict). Scheduled runs retry once \`fork/patches\` or \`main\` changes; to retry as is, run **Fork sync** by hand."
+          } > body.md
+          title="Fork sync blocked at v$VERSION"
+          number="$(gh issue list --state open --search "\"Fork sync blocked\" in:title" --json number -q '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --title "$title" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md
+          fi
+
+  canary:
+    name: Try the patches on upstream main
+    if: github.event.schedule == '43 5 * * *' && github.repository != 'pingdotgg/t3code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - env:
+          FORK_PATCHES_DIR: ${{ runner.temp }}/patches
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          title="Patches conflict with upstream main"
+          number="$(gh issue list --state open --search "\"$title\" in:title" --json number -q '.[0].number // empty')"
+          status=0
+          .github/fork/sync.sh rebase main || status=$?
+          if [ "$status" = 0 ]; then
+            [ -z "$number" ] || gh issue close "$number" --comment "The patches apply to upstream main again."
+            exit 0
+          fi
+          [ "$status" = 3 ] || exit "$status"
+          {
+            echo "Upstream main changed in a way the next release will conflict with ($(date -u +%F)). Nothing is broken yet."
+            echo
+            printf '```\n%s\n```\n\n' "$(git -C "$FORK_PATCHES_DIR" diff --name-only --diff-filter=U)"
+            echo "You can wait for the release, or resolve it now and save the resolution: [FORK.md]($GITHUB_SERVER_URL/$GH_REPO/blob/main/FORK.md#resolving-a-conflict)."
+          } > body.md
+          if [ -n "$number" ]; then gh issue edit "$number" --body-file body.md; else gh issue create --title "$title" --body-file body.md; fi
