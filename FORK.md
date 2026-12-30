@@ -58,7 +58,7 @@ git push origin HEAD:fork/patches
 gh workflow run fork-release.yml -f version=<current version> -f replace=true
 ```
 
-A replaced release keeps its version number, so apps already on that version do not see an update. Reinstall it, or wait for the next upstream release. To drop or edit a patch, use `git rebase -i` and `git push --force-with-lease`.
+A replaced release keeps its version number, so apps already on that version do not see an update, and `t3 update` and `install.sh` skip a version that is already downloaded. Those machines get the patch with the next upstream release. To drop or edit a patch, use `git rebase -i` and `git push --force-with-lease`.
 
 Prefer new files and one-line edits: every line you touch in upstream's files is a line that can conflict.
 
