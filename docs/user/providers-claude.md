@@ -15,7 +15,7 @@ Click **Set up** next to Claude Code on the Welcome page, or open Claude Code in
 
 To continue a T3 Claude thread in the Claude app or at [claude.ai/code](https://claude.ai/code), enable **Remote Control for all sessions** in Claude Code and start a new thread. T3 asks Claude to connect only when Claude reports that [Remote Control](https://code.claude.com/docs/en/remote-control) is available and set to start automatically. Your organization must allow it. T3 Connect is independent.
 
-Keep the host and Claude session running. Prompts sent from the Claude app may be missing from the T3 transcript. Turn off automatic Remote Control in Claude Code to stop connecting future sessions.
+Keep the host and Claude session running. A prompt sent from the Claude app shows up in the T3 thread as a **From Claude app** row. Turn off automatic Remote Control in Claude Code to stop connecting future sessions.
 
 ## Multiple accounts and presets
 
